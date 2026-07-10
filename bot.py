@@ -5,6 +5,9 @@ import json
 import logging
 import os
 import re
+import subprocess
+import sys
+import time
 from typing import Any
 
 import requests
@@ -43,22 +46,34 @@ RESULTS_CACHE: dict[str, list[str]] = {}
 class SearchState(StatesGroup):
     waiting_query = State()
 
-
 search_menu = ReplyKeyboardMarkup(
     keyboard=[
-        [KeyboardButton(text="📂 Любые данные")],
-        [KeyboardButton(text="🔎 По ФИО"), KeyboardButton(text="📞 По телефону")],
-        [KeyboardButton(text="📧 По Telegram"), KeyboardButton(text="🧾 По ИНН")],
-        [KeyboardButton(text="🌐 По IP"), KeyboardButton(text="📸 По фото лица")],
+        [KeyboardButton(text="📁 Любые данные")],
+        [
+            KeyboardButton(text="🔎 По ФИО"),
+            KeyboardButton(text="📞 По телефону"),
+        ],
+        [
+            KeyboardButton(text="✉️ По Telegram"),
+            KeyboardButton(text="🧾 По ИНН"),
+        ],
+        [KeyboardButton(text="🔎 По username")],
+        [
+            KeyboardButton(text="🌐 По IP"),
+            KeyboardButton(text="📸 По фото лица"),
+        ],
     ],
     resize_keyboard=True,
 )
+
+
 
 TYPE_MAP = {
     "📂 Любые данные": "anydata",
     "🔎 По ФИО": "fullname",
     "📞 По телефону": "phonenumber",
     "📧 По Telegram": "telegram",
+    "🔎 По username": "username",
     "🧾 По ИНН": "inn",
     "🌐 По IP": "ip",
     "📸 По фото лица": "photo",
@@ -162,6 +177,147 @@ def detect_search_type(query: str) -> str:
         return "fullname"
 
     return "anydata"
+
+
+
+
+# =========================
+# SHERLOCK USERNAME SEARCH
+# =========================
+
+def run_sherlock(username: str, site_timeout: int = 5) -> dict:
+    username = username.strip().lstrip("@")
+
+    if not username:
+        raise ValueError("Username не указан")
+
+    if not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", username):
+        raise ValueError(
+            "Username может содержать латинские буквы, "
+            "цифры, точку, дефис и нижнее подчёркивание"
+        )
+
+    command = [
+        sys.executable,
+        "-m",
+        "sherlock_project",
+        username,
+        "--timeout",
+        str(site_timeout),
+        "--print-found",
+        "--no-color",
+        "--local",
+    ]
+
+    started = time.monotonic()
+
+    process = subprocess.run(
+        command,
+        capture_output=True,
+        text=True,
+        timeout=180,
+        check=False,
+    )
+
+    elapsed = round(time.monotonic() - started, 2)
+
+    stdout = process.stdout or ""
+    stderr = process.stderr or ""
+
+    results = []
+
+    for raw_line in stdout.splitlines():
+        line = raw_line.strip()
+
+        if not line.startswith("[+]"):
+            continue
+
+        line = line[3:].strip()
+
+        if ": " not in line:
+            continue
+
+        site, url = line.split(": ", 1)
+
+        site = site.strip()
+        url = url.strip()
+
+        if not url.startswith(("https://", "http://")):
+            continue
+
+        results.append(
+            {
+                "site": site,
+                "url": url,
+            }
+        )
+
+    if process.returncode != 0 and not results:
+        error_text = (
+            stderr.strip()
+            or stdout.strip()
+            or "Sherlock завершился с ошибкой"
+        )
+
+        raise RuntimeError(error_text[:1200])
+
+    return {
+        "username": username,
+        "results": results,
+        "found": len(results),
+        "time": elapsed,
+    }
+
+
+async def run_sherlock_async(
+    username: str,
+    site_timeout: int = 5,
+) -> dict:
+    return await asyncio.to_thread(
+        run_sherlock,
+        username,
+        site_timeout,
+    )
+
+
+def build_sherlock_pages(data: dict) -> list[str]:
+    username = safe(data.get("username"))
+    results = data.get("results") or []
+    elapsed = safe(data.get("time"))
+
+    header = (
+        "🔎 <b>Поиск по username</b>\n\n"
+        f"👤 Username: <code>{username}</code>\n"
+        f"✅ Найдено совпадений: <b>{len(results)}</b>\n"
+        f"⏱ Время: {elapsed} сек."
+    )
+
+    if not results:
+        return [
+            header
+            + "\n\n"
+            + "Совпадений на проверенных площадках не найдено."
+        ]
+
+    pages = []
+    chunk_size = 20
+
+    for start in range(0, len(results), chunk_size):
+        chunk = results[start:start + chunk_size]
+        lines = [header, ""]
+
+        for item in chunk:
+            site = safe(item.get("site"))
+            url = safe(item.get("url"))
+
+            lines.append(
+                f'• <b>{site}</b>\n'
+                f'<a href="{url}">{url}</a>'
+            )
+
+        pages.append(limit_page("\n\n".join(lines)))
+
+    return pages
 
 
 # =========================
@@ -805,6 +961,53 @@ async def search_handler(message: Message, state: FSMContext):
         return
 
     await message.answer("🔍 Ищу...")
+
+
+    if search_type == "username":
+        status_msg = await message.answer(
+            "🔎 Ищу username по открытым площадкам...\n"
+            "Обычно это занимает от нескольких секунд "
+            "до нескольких минут."
+        )
+
+        try:
+            result = await run_sherlock_async(
+                query,
+                site_timeout=5,
+            )
+
+            pages = build_sherlock_pages(result)
+            await send_pages(message, pages)
+
+            with contextlib.suppress(Exception):
+                await status_msg.delete()
+
+        except subprocess.TimeoutExpired:
+            with contextlib.suppress(Exception):
+                await status_msg.delete()
+
+            await message.answer(
+                "❌ Sherlock не завершил поиск за 3 минуты."
+            )
+
+        except Exception as error:
+            with contextlib.suppress(Exception):
+                await status_msg.delete()
+
+            await message.answer(
+                "❌ <b>Ошибка поиска username:</b>\n"
+                f"<code>{safe(error)}</code>",
+                parse_mode="HTML",
+            )
+
+        await state.clear()
+
+        await message.answer(
+            "Можешь отправить новый запрос "
+            "или выбрать тип кнопкой:",
+            reply_markup=search_menu,
+        )
+        return
 
     try:
         result = api_search(search_type, query)
